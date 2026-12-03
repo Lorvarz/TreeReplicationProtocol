@@ -1,8 +1,28 @@
 {
   "fanout": 2,
+  "rpc_timeout_ms": 250,
+  "callback_wait_ms": 500,
+  "attempts": 3,
+  "read_hops": 8,
+  "utd_spread": 2,
+  "utd_notify_limit": 8,
+  "read_fallback": 2,
+  "split_lineage": null,
   "nodes": [
-    {"id": "n0", "addr": "127.0.0.1:7100", "priority": 30},
-    {"id": "n1", "addr": "127.0.0.1:7101", "priority": 20},
-    {"id": "n2", "addr": "127.0.0.1:7102", "priority": 10}
+    {
+      "id": "n0",
+      "addr": "127.0.0.1:7100",
+      "priority": 0
+    },
+    {
+      "id": "n1",
+      "addr": "127.0.0.1:7101",
+      "priority": 0
+    },
+    {
+      "id": "n2",
+      "addr": "127.0.0.1:7102",
+      "priority": 0
+    }
   ]
 }
