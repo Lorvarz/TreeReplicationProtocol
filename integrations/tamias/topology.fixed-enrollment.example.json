@@ -1,0 +1,9 @@
+{
+  "split_lineage": "replace-with-a-fresh-deployment-lineage",
+  "fanout": 2,
+  "nodes": [
+    {"id": "n0", "addr": "192.0.2.20:7100", "priority": 30},
+    {"id": "n1", "addr": "192.0.2.21:7100", "priority": 20},
+    {"id": "n2", "addr": "192.0.2.22:7100", "priority": 10}
+  ]
+}

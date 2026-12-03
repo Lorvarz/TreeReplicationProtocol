@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TreeReplication JSONL process contract",
+  "description": "Validates decoded values, not raw JSONL. On stdin send only command variants. The Rust CLI requires decimal JSON integer tokens for seq, delta and min_state: no decimal point or exponent (for example 1, not 1.0 or 1e0), even when a value passes JSON Schema integer validation. See PROCESS_MESSAGES.md for stream rules and error codes.",
+  "oneOf": [
+    {
+      "title": "modify command",
+      "type": "object",
+      "properties": {
+        "op": {"const": "modify"},
+        "seq": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "delta": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807}
+      },
+      "required": ["op", "seq", "delta"],
+      "additionalProperties": false
+    },
+    {
+      "title": "read command",
+      "type": "object",
+      "properties": {
+        "op": {"const": "read"},
+        "min_state": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 0},
+        "strict": {"type": "boolean", "default": false}
+      },
+      "required": ["op"],
+      "additionalProperties": false
+    },
+    {
+      "title": "ready event",
+      "type": "object",
+      "properties": {
+        "event": {"const": "ready"},
+        "id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"},
+        "addr": {"type": "string", "description": "SocketAddr rendered as IPv4:port or [IPv6]:port"}
+      },
+      "required": ["event", "id", "addr"],
+      "additionalProperties": false
+    },
+    {
+      "title": "modify result",
+      "type": "object",
+      "properties": {
+        "event": {"const": "result"},
+        "op": {"const": "modify"},
+        "seq": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "state": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "value": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+        "root": {"type": "string"},
+        "leaf": {"type": "string"}
+      },
+      "required": ["event", "op", "seq", "state", "value", "root", "leaf"],
+      "additionalProperties": false
+    },
+    {
+      "title": "read result",
+      "type": "object",
+      "properties": {
+        "event": {"const": "result"},
+        "op": {"const": "read"},
+        "state": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "value": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+        "leaf": {"type": "string"}
+      },
+      "required": ["event", "op", "state", "value", "leaf"],
+      "additionalProperties": false
+    },
+    {
+      "title": "command error",
+      "type": "object",
+      "properties": {
+        "event": {"const": "error"},
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string"}
+      },
+      "required": ["event", "code", "message"],
+      "additionalProperties": false
+    }
+  ]
+}

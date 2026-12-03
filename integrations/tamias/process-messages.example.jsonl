@@ -1,0 +1,14 @@
+{"event":"ready","id":"n0","addr":"192.0.2.20:7100"}
+{"event":"ready","id":"workload-a","addr":"192.0.2.30:49152"}
+{"op":"modify","seq":1,"delta":7}
+{"event":"result","op":"modify","seq":1,"state":1,"value":7,"root":"n0","leaf":"n1"}
+{"op":"read","min_state":1,"strict":true}
+{"event":"result","op":"read","state":1,"value":7,"leaf":"n1"}
+{"event":"error","code":"invalid_command","message":"missing field `delta`"}
+{"event":"error","code":"sequence_conflict","message":"sequence already used with a different delta; use a new sequence for a different command"}
+{"event":"error","code":"history_capacity","message":"root did not admit this payload"}
+{"event":"error","code":"result_timeout","message":"no complete leaf result within the retry budget; the mutation may have taken effect; retry the same sequence and delta"}
+{"event":"error","code":"unresolved_mutation","message":"retry the outstanding sequence with its original delta first"}
+{"event":"error","code":"read_id_exhausted","message":"restart this session"}
+{"event":"error","code":"read_timeout","message":"no leaf answered within the retry budget at the required state"}
+{"event":"error","code":"state_exhausted","message":"root cannot assign a state to a new mutation"}
