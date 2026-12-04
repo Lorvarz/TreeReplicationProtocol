@@ -18,7 +18,7 @@ This section shows what information each node type will keep track of to enact t
 `Children`: List of the node’s children in the tree. Null for leaves  
 `Siblings`: List of the node’s siblings in the tree. Can be empty  
 `Root`: The address of the tree’s root server  
-`Size`: how many total children the node has  
+`Size`: how many descendants the node has\
 `UpToDateList`: list of up-to-date nodes; is a subset of siblings. Used by leaves to coordinate responses to R-requests  
 `HighestState`: highest application state number across siblings  
 `MyState`: the node’s own application state number  
@@ -36,32 +36,20 @@ Also, assume that whenever a client receives a response from a leaf, it will che
 
 #### M-Request Path
 
-The client sends the M-request to its stored RootNode.  
-If no complete matching leaf result arrives after some retries via the root, then it sends the same M-request to a leaf.  
-If the node *is* the root:  
-It initiates the request cascade (see below)  
-Otherwise  
-It passes the request to its parent. The parent will recursively pass it up the tree until the real root is found (which starts branch 1 of this conditional)  
-The root node starts the request cascade by doing the following:
+The client sends the M-request to its stored `RootNode`. If it still has no complete matching leaf result after retrying, it sends the same request to a leaf. Any node other than the root passes the request up to its parent.
 
-1. Atomically fetch and increase `MyState`, assigning the newest state value to the current request  
-2. Send cascading request down to its children  
-3. Execute the request locally (in order of the state number for multithreaded servers using a mux)
+The root gives each new request the next state number and records it in its log. The last state it has applied, `MyState`, can be behind the last number it assigned.
 
 A node acts as the root only if it has no parent and is the authorized root of its active tree. A detached node does not become a root by losing its parent. A node with no children in its active tree is a leaf.
 
-When the non-root nodes receive a cascading request:  
-Send ACK to parent.   
-Check if the state number is exactly 1 more than the local `MyState`.  
-If it’s not:  
- Log it for later. When the gap in the state sequence is filled, it will be processed  
-If it is, process the request:
+Each node keeps a log of requests by state number. When a child records a request, it sends an ACK to its parent. If it receives the same request again, it sends another ACK without applying the request twice.
 
-1. Send cascading request down to its children (if any)  
-2. Execute the request locally, increasing `MyState`  
-3. Repeatedly process the next request in the log if one exists.
+A parent sends one request per message. It can send later requests even if its log has a gap or a child has not ACKed an earlier request. It tracks ACKs separately for each child and retries only what that child has not ACKed. If a child ACKs state 3 but not state 2, the parent retries state 2 without resending state 3. Retries stop when the child ACKs the request or is no longer attached to that parent.
 
-If the node is a leaf, it sends the complete request result, including the request’s state number, to the client. This is the mutation response; the client advances `LastState` only when it receives this complete result. No all-leaf response threshold is required.  
+To apply requests, start at `MyState + 1` and work through the log in order. Stop at the first gap and resume when the missing request arrives. Applying a request does not wait for ACKs from children.
+
+A leaf sends the result and its state number to the client. The client advances `LastState` only when it receives a complete matching result, not on an ACK. It does not wait for other leaves.
+
 Then, if its final `MyState` is equal to or higher than the known `HighestState`, it sends an up-to-date notification (`UTDNotification`)  to the servers in `UpToDateList` and itself (see [Leaf Coordination](#lazy-leaf-coordination)).
 
 #### R-Request path
@@ -115,19 +103,19 @@ When the tree is initialized, each leaf will hold a `HighestState` of 0 and an `
 
 #### Branch Repair
 
-Each server pings its parent for a heartbeat. After a fixed number of missed heartbeats, it suspects that the parent has failed. A timeout is only a suspicion; it does not prove that the parent or a child slot is empty.
+Each child pings its parent for a heartbeat. The child counts missed replies, and the parent uses the same pings to track when it last heard from each child. A parent gives a newly attached child time to send its first heartbeat.
 
-The server checks its `Ancestors` list, nearest first. The first responsive ancestor that is still attached to the active root becomes the savior. The savior proposes the repair; the active root arbitrates safe tree changes. If no attached ancestor responds, the orphaned part stays pending until it can try again. This repair does not choose a new root; loss of contact with the root has its own rule below.
+If a parent stops hearing from a leaf, it reports the leaf to the root after enough missed heartbeats. The root checks that the leaf is still attached as reported and has no children. The slot is free only once the root records the removal.
+
+If a server misses enough replies from its parent, it checks its `Ancestors` list, nearest first. The first responsive ancestor still attached to the root becomes the savior and proposes the repair. If no attached ancestor responds, the orphaned part waits and tries again. This repair does not choose a new root; loss of contact with the root has its own rule below.
 
 Reports about the same broken attachment are grouped together. Repeated reports for the same orphan head do not create extra work. The savior starts one fixed, short collection window and one bounded search down its reachable children. A distinct head that arrives after the window is handled in a later repair round.
 
-The savior asks each visited server which child slots are verified free and which routes lead farther down the tree. It makes one bounded plan for the replacement and the intact orphaned parts together. It prefers a plan with a lower maximum depth, then smaller differences in branch depth, then less movement and catch-up. Cached `Size` can help choose where to look, but it does not prove that a slot is free. An unresponsive child or unknown slot is not treated as empty.
+The savior looks for free child slots in the reachable part of the tree. It tries to reconnect as many orphaned parts as it can, then favors a shallower, more even tree and less work moving nodes and catching them up. It can use the failed child's slot if the same change removes that child. An unrelated child that does not answer still takes up a slot.
 
 Before a change is activated, the root reserves the affected slots and checks them again. Joins and other repairs must not claim the same slots at the same time. A node must be brought up to date from a verified state donor before it becomes active in its new place. If the bounded search cannot place a head safely, that head remains pending.
 
-The original successor rule was to use the lowest-state leaf in the failed branch. The approved joint placement does not settle which nodes may be chosen as a replacement, or whether a repair may proceed without one. Keep the successor eligible only when it fits the safe placement plan; the candidate pool and the no-slot policy remain open.
-
-The root assigns the state number internally and forwards the ordered request; it does not send a separate state-number receipt to the client. The client receives the state number with the complete result from an applying leaf, as described in the [M-Request Path](#m-request-path). This repair does not change root ordering, node-to-node receipt ACKs, or mutation completion.
+The first repair uses the leaf with the lowest applied state among the orphaned parts being considered, breaking ties by node ID. The plan must fit both that leaf and the head of its part of the tree. Later repairs to the same break do not need another replacement.
 
 #### Root Replacement
 
@@ -157,8 +145,8 @@ See [Split-root cutover](docs/split-root-cutover.md) for the message, fencing an
 
 #### A New Server Joins
 
-When a new server joins the network, it sends a join request to the root.  
-The root scans its children for the one with the lowest `Size` and forwards the join request to it (break ties arbitrarily).  
-The recipient of the forwarded request does the same, continuing until a node with a vacant child position is reached.   
-That node adds the server as a child and performs a state transfer. Note that this only makes the new node as up-to-date as its immediate parent, but this will be fine since it will later catch up.  
-Additionally, a new node asks its leaf siblings for their `HighestState` and `UpToDateList`, so it knows who to forward requests to right away. If it finds itself to be up-to-date, it immediately sends out a `UTDNotification` as described before.
+The new server sends a join request to the root. Starting at the root, look for a vacant child slot. If the current node is full, go down to its child with the smallest `Size`, breaking ties by node ID. Repeat until there is a free slot.
+
+The chosen parent sends a copy of its applied state and saved results, along with any freshness information it has collected from nearby leaves. The new server starts serving once it has the copy and the root has recorded the join. Its parent then sends requests newer than the copy so it can catch up.
+
+If the join cannot go ahead yet, the new server retries for a limited time. The root plans each retry using the current tree. If a failed parent has been removed, the root can choose another one.

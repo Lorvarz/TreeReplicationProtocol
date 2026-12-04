@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
+    ops::Bound::{Excluded, Unbounded},
 };
 
 #[allow(
@@ -186,6 +187,15 @@ impl Replica {
     pub fn applied_job(&self, state: State) -> Option<&Job> {
         self.history
             .get(usize::try_from(state.checked_sub(1)?).ok()?)
+    }
+
+    pub fn cascade_after(&self, state: State) -> impl Iterator<Item = &Job> {
+        let start = usize::try_from(state).unwrap_or(usize::MAX);
+        self.history.get(start..).unwrap_or_default().iter().chain(
+            self.pending
+                .range((Excluded(state), Unbounded))
+                .filter_map(|(_, pending)| pending.ready.then_some(&pending.job)),
+        )
     }
 
     pub fn suffix(&self, after: State, through: State) -> Option<&[Job]> {

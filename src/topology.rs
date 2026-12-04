@@ -382,8 +382,31 @@ impl Topology {
 
     pub(crate) fn vacancies(&self, id: &str, broken: &Edge) -> usize {
         let occupied = self.nodes[id].children.len();
-        let withheld = usize::from(id == broken.parent && self.first_cut(broken).is_some());
-        self.fanout.saturating_sub(occupied + withheld)
+        let retiring =
+            usize::from(id == broken.parent && self.accepts(&broken.child, id, broken.generation));
+        self.fanout.saturating_sub(occupied - retiring)
+    }
+
+    pub(crate) fn with_leaf_retirement(
+        &self,
+        version: usize,
+        edge: &Edge,
+    ) -> Result<Self, &'static str> {
+        if version != self.version() + 1
+            || !self.attached(&edge.parent)
+            || !self.accepts(&edge.child, &edge.parent, edge.generation)
+            || !self.nodes[&edge.child].children.is_empty()
+        {
+            return Err("stale_or_invalid_leaf_retirement");
+        }
+        let mut next = self.clone();
+        next.nodes.get_mut(&edge.child).unwrap().parent = None;
+        next.reindex()?;
+        next.changes.push(Change::RetireLeaf {
+            version,
+            edge: edge.clone(),
+        });
+        Ok(next)
     }
 
     pub(crate) fn with_repair(&self, cut: &RepairCut) -> Result<Self, &'static str> {

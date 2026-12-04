@@ -19,7 +19,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-const MISSES: usize = 3;
+const MISSES: u32 = 3;
 const WINDOW: Duration = Duration::from_millis(200);
 const HEADS: usize = 8;
 const SEARCH_NODES: usize = 24;
@@ -92,16 +92,87 @@ fn successor(view: &Topology, heads: &[Edge], samples: &Samples) -> Option<(Edge
 
 impl Server {
     pub(super) fn heartbeat_reply(&self, child: &str, generation: usize) -> Reply {
-        let local = self.state.lock().unwrap();
+        let mut local = self.state.lock().unwrap();
         if local.phase != Phase::Waiting
             && !local.suspect
             && local.topology.attached(&self.id)
             && local.topology.accepts(child, &self.id, generation)
         {
+            local.child_heartbeats.insert(
+                Edge {
+                    parent: self.id.clone(),
+                    child: child.into(),
+                    generation,
+                },
+                Instant::now(),
+            );
             Reply::Ack
         } else {
             Reply::error("stale_heartbeat")
         }
+    }
+
+    fn child_heartbeat_timeout(&self) -> Duration {
+        self.settings.rpc * (2 * MISSES + 1)
+    }
+
+    pub(super) async fn watch_children(&self) {
+        loop {
+            sleep(self.settings.rpc).await;
+            let candidate = {
+                let mut local = self.state.lock().unwrap();
+                let view = local.topology.clone();
+                if local.phase == Phase::Waiting || local.suspect || !view.attached(&self.id) {
+                    local.child_heartbeats.clear();
+                    continue;
+                }
+                let now = Instant::now();
+                view.nodes[&self.id]
+                    .children
+                    .iter()
+                    .filter_map(|child| {
+                        let edge = view.edge(child).unwrap();
+                        let last = *local.child_heartbeats.entry(edge.clone()).or_insert(now);
+                        (now - last >= self.child_heartbeat_timeout()
+                            && view.nodes[child].children.is_empty())
+                        .then_some((edge, last))
+                    })
+                    .min_by_key(|(_, last)| *last)
+                    .map(|(edge, _)| (edge, view.version() + 1, view.nodes[&view.root].addr))
+            };
+            if let Some((edge, version, root)) = candidate {
+                if root == self.addr {
+                    self.retire_leaf(edge, version).await;
+                } else {
+                    let request = Request::ReportMissingLeaf { edge, version };
+                    let _: io::Result<Reply> = wire::rpc(root, &request, self.settings.rpc).await;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn retire_leaf(&self, edge: Edge, version: usize) -> Reply {
+        let Ok(_admission) = self.admission.try_lock() else {
+            return Reply::error("membership_busy");
+        };
+        let mut local = self.state.lock().unwrap();
+        if local.topology.root != self.id {
+            return Reply::error("leaf_retirement_requires_root");
+        }
+        let expired = edge.parent != self.id
+            || local
+                .child_heartbeats
+                .get(&edge)
+                .is_some_and(|last| last.elapsed() >= self.child_heartbeat_timeout());
+        let change = Change::RetireLeaf { version, edge };
+        if local.topology.changes().get(version.saturating_sub(1)) == Some(&change) {
+            return Reply::Ack;
+        }
+        if !expired {
+            return Reply::error("leaf_heartbeat_not_expired");
+        }
+        self.install_change(&mut local, &change)
+            .map_or_else(Reply::error, |()| Reply::Ack)
     }
 
     pub(super) fn inspect(&self, id: &str, version: usize) -> Reply {
@@ -139,7 +210,7 @@ impl Server {
 
     pub(super) async fn watch_parent(&self) {
         let mut incoming = None;
-        let mut misses = 0usize;
+        let mut misses = 0;
         loop {
             sleep(self.settings.rpc).await;
             let view = self.topology();

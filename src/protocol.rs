@@ -72,6 +72,7 @@ pub struct RepairCut {
 pub enum Change {
     Join(JoinCut),
     Repair(RepairCut),
+    RetireLeaf { version: usize, edge: Edge },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +144,10 @@ pub enum Request {
     Heartbeat {
         from: String,
         generation: usize,
+    },
+    ReportMissingLeaf {
+        edge: Edge,
+        version: usize,
     },
     Inspect {
         id: String,

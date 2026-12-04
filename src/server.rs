@@ -13,13 +13,14 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot},
+    sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch},
     task::JoinSet,
-    time::sleep,
+    time::Instant,
 };
 
 mod membership;
 mod repair;
+mod replication;
 
 use membership::{Hold, Stage};
 use repair::Batch;
@@ -29,7 +30,7 @@ pub struct Server {
     addr: SocketAddr,
     settings: Settings,
     state: Mutex<Local>,
-    work: Notify,
+    work: watch::Sender<()>,
     reports: Mutex<BTreeMap<Edge, Batch>>,
     admission: AsyncMutex<()>,
 }
@@ -42,6 +43,7 @@ struct Local {
     hold: Option<Hold>,
     stage: Option<Stage>,
     suspect: bool,
+    child_heartbeats: BTreeMap<Edge, Instant>,
     replica: Replica,
     leaf: Option<LeafState>,
 }
@@ -109,10 +111,11 @@ impl Server {
                 hold: None,
                 stage: None,
                 suspect: false,
+                child_heartbeats: BTreeMap::new(),
                 replica: Replica::new(machine),
                 leaf,
             }),
-            work: Notify::new(),
+            work: watch::channel(()).0,
             reports: Mutex::new(BTreeMap::new()),
             admission: AsyncMutex::new(()),
         }
@@ -152,17 +155,28 @@ impl Server {
     async fn serve(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let slots = Arc::new(Semaphore::new(512));
         let mut sessions = JoinSet::new();
-        let replication = Arc::clone(self).replicate_in_order();
+        let application = self.apply_in_order();
+        let cascade = self.cascade();
         let sync = self.sync_membership();
-        let heartbeat = self.watch_parent();
+        let parent_heartbeat = self.watch_parent();
+        let child_heartbeats = self.watch_children();
         let repairs = self.run_batches();
-        tokio::pin!(replication, sync, heartbeat, repairs);
+        tokio::pin!(
+            application,
+            cascade,
+            sync,
+            parent_heartbeat,
+            child_heartbeats,
+            repairs
+        );
         loop {
             tokio::select! {
                 outcome = &mut sync => return outcome,
-                _ = &mut heartbeat => return Err(io::Error::other("heartbeat stopped")),
+                _ = &mut parent_heartbeat => return Err(io::Error::other("parent heartbeat worker stopped")),
+                _ = &mut child_heartbeats => return Err(io::Error::other("child heartbeat worker stopped")),
                 _ = &mut repairs => return Err(io::Error::other("repair coordinator stopped")),
-                _ = &mut replication => return Err(io::Error::other("replication worker stopped")),
+                _ = &mut application => return Err(io::Error::other("application worker stopped")),
+                _ = &mut cascade => return Err(io::Error::other("cascade worker stopped")),
                 _ = sessions.join_next(), if !sessions.is_empty() => {},
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
@@ -212,15 +226,16 @@ impl Server {
                     {
                         Err("invalid_replication_edge")
                     } else {
-                        local.replica.buffer(Job { entry, callback })
+                        local.replica.buffer(Job { entry, callback }).map(|()| {
+                            local.replica.release(version);
+                        })
                     }
                 };
+                if result.is_ok() {
+                    self.wake_workers();
+                }
                 let reply = result.map_or_else(Reply::error, |_| Reply::Ack);
                 let _ = wire::send(&mut stream, &reply, limit).await;
-                if result.is_ok() {
-                    self.state.lock().unwrap().replica.release(version);
-                    self.work.notify_one();
-                }
             }
             Request::Read { read } => {
                 if !self.state.lock().unwrap().ready(&self.id)
@@ -285,6 +300,7 @@ impl Server {
                     })
             }
             Request::Heartbeat { from, generation } => self.heartbeat_reply(&from, generation),
+            Request::ReportMissingLeaf { edge, version } => self.retire_leaf(edge, version).await,
             Request::Inspect { id, version } => self.inspect(&id, version),
             Request::LocateRepair { old, savior } => self.locate(&old, &savior).await,
             Request::ReportOrphan { old, broken } => self.register(old, broken).await,
@@ -419,7 +435,7 @@ impl Server {
                 return match local.replica.assign(key, delta, callback) {
                     Ok(new) => {
                         if new {
-                            self.work.notify_one();
+                            self.wake_workers();
                         }
                         Reply::Ack
                     }
@@ -444,112 +460,8 @@ impl Server {
             .unwrap_or_else(|_| Reply::error("route_unavailable"))
     }
 
-    async fn replicate_in_order(self: Arc<Self>) {
-        let mut receipts = BTreeMap::<Edge, State>::new();
-        loop {
-            let (deliveries, applied) = {
-                let mut local = self.state.lock().unwrap();
-                let topology = Arc::clone(&local.topology);
-                receipts.retain(|edge, _| topology.accepts(&edge.child, &self.id, edge.generation));
-                let mut deliveries = Vec::new();
-                let mut applied = None;
-                if local.phase != Phase::Waiting && topology.attached(&self.id) {
-                    let next = local.replica.next();
-                    let tip = next
-                        .as_ref()
-                        .map_or_else(|| local.replica.read().0, |job| job.entry.state);
-                    for id in &topology.nodes[&self.id].children {
-                        let child = &topology.nodes[id];
-                        let edge = topology.edge(id).unwrap();
-                        let cursor = *receipts.entry(edge.clone()).or_insert(child.base);
-                        if cursor < tip {
-                            let state = cursor + 1;
-                            let job = next
-                                .as_ref()
-                                .filter(|job| job.entry.state == state)
-                                .or_else(|| local.replica.applied_job(state))
-                                .unwrap();
-                            deliveries.push((edge, child.addr, job.clone()));
-                        }
-                    }
-                    if deliveries.is_empty()
-                        && let Some(Job { entry, callback }) = next
-                    {
-                        let value = local.replica.apply_next(&entry);
-                        local.finish_catchup();
-                        let ready = local.ready(&self.id);
-                        let peers = local.leaf.as_mut().map(|leaf| {
-                            leaf.on_apply(
-                                &self.id,
-                                entry.state,
-                                self.settings.utd_spread,
-                                self.settings.utd_notify_limit,
-                            )
-                        });
-                        applied = Some((
-                            entry,
-                            value,
-                            callback,
-                            peers.filter(|_| ready),
-                            topology.root.clone(),
-                        ));
-                    }
-                }
-                (deliveries, applied)
-            };
-            if let Some((entry, value, callback, peers, root)) = applied {
-                if let Some(peers) = peers {
-                    let state = entry.state;
-                    self.event(
-                        callback,
-                        &Event::ModifyResult {
-                            root,
-                            leaf: self.id.clone(),
-                            entry,
-                            value,
-                        },
-                    )
-                    .await;
-                    self.notify_peers(peers, state).await;
-                } else {
-                    tokio::task::yield_now().await;
-                }
-                continue;
-            }
-            if deliveries.is_empty() {
-                self.work.notified().await;
-                continue;
-            }
-            let mut sends = JoinSet::new();
-            for (edge, addr, Job { entry, callback }) in deliveries {
-                let limit = self.settings.rpc;
-                sends.spawn(async move {
-                    let state = entry.state;
-                    let request = Request::Replicate {
-                        from: edge.parent.clone(),
-                        generation: edge.generation,
-                        entry,
-                        callback,
-                    };
-                    (
-                        edge,
-                        state,
-                        wire::rpc::<_, Reply>(addr, &request, limit).await,
-                    )
-                });
-            }
-            let mut stalled = false;
-            while let Some(outcome) = sends.join_next().await {
-                if let Ok((edge, state, Ok(Reply::Ack))) = outcome {
-                    receipts.insert(edge, state);
-                } else {
-                    stalled = true;
-                }
-            }
-            if stalled {
-                tokio::select! { _ = sleep(self.settings.rpc) => {}, _ = self.work.notified() => {} }
-            }
-        }
+    fn wake_workers(&self) {
+        self.work.send_modify(|_| {});
     }
 
     async fn event(&self, endpoint: SocketAddr, event: &Event) -> bool {

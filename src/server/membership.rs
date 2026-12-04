@@ -79,14 +79,33 @@ impl Server {
             id: self.id.clone(),
             addr: self.addr,
         };
+        let rpc = self.settings.rpc;
+        let attempt_limit = rpc * 24;
+        let admission_limit = (attempt_limit * 4).max(std::time::Duration::from_secs(5));
+        let deadline = tokio::time::Instant::now() + admission_limit;
         loop {
-            match wire::rpc(self.root_addr(), &request, self.settings.rpc * 24).await {
+            if self.state.lock().unwrap().phase != Phase::Waiting {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() + attempt_limit > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "join_admission_timeout",
+                ));
+            }
+            match wire::rpc(self.root_addr(), &request, attempt_limit).await {
                 Ok(Reply::Ack) => return Ok(()),
-                Ok(Reply::Error { code }) if code != "membership_busy" => {
+                Ok(Reply::Error { code })
+                    if !matches!(
+                        code.as_str(),
+                        "membership_busy" | "join_prepare_unavailable" | "join_prepare_changed"
+                    ) =>
+                {
                     return Err(io::Error::other(code));
                 }
-                _ => sleep(self.settings.rpc).await,
+                _ => {}
             }
+            tokio::time::sleep_until((tokio::time::Instant::now() + rpc).min(deadline)).await;
         }
     }
 
@@ -339,6 +358,9 @@ impl Server {
         let next = match change {
             Change::Join(cut) => local.topology.with_join(cut)?,
             Change::Repair(cut) => local.topology.with_repair(cut)?,
+            Change::RetireLeaf { version, edge } => {
+                local.topology.with_leaf_retirement(*version, edge)?
+            }
         };
         let mut freshness = Vec::new();
         match change {
@@ -398,7 +420,9 @@ impl Server {
                 .get_or_insert_with(|| LeafState::from_prefix(&self.id, &next.leaves, applied));
             match change {
                 Change::Join(cut) => leaf.refresh(&next.leaves, &cut.plan.id, cut.applied),
-                Change::Repair(_) => leaf.refresh(&next.leaves, &self.id, applied),
+                Change::Repair(_) | Change::RetireLeaf { .. } => {
+                    leaf.refresh(&next.leaves, &self.id, applied);
+                }
             }
             for meta in freshness {
                 leaf.learn(meta, false);
@@ -406,9 +430,12 @@ impl Server {
         } else {
             local.leaf = None;
         }
+        local
+            .child_heartbeats
+            .retain(|edge, _| next.accepts(&edge.child, &self.id, edge.generation));
         local.topology = Arc::new(next);
         local.finish_catchup();
-        self.work.notify_one();
+        self.wake_workers();
         Ok(())
     }
 
@@ -448,8 +475,10 @@ impl Server {
                 (id, addr, reply)
             });
         }
-        while let Some(Ok((id, addr, Ok(reply)))) = queries.join_next().await {
-            if matches!(reply, Reply::Ack) && self.topology().version() == version {
+        while let Some(outcome) = queries.join_next().await {
+            if let Ok((id, addr, Ok(Reply::Ack))) = outcome
+                && self.topology().version() == version
+            {
                 return Reply::LeafEndpoint { id, addr };
             }
         }
